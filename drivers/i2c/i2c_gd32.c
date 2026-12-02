@@ -107,6 +107,7 @@ struct i2c_gd32_data {
 	bool addr_10_bits;
 	bool waiting_for_start;
 	bool sync_done;
+	bool stop_requested;
 #ifdef CONFIG_I2C_GD32_DMA
 	/* DMA is only used for single-message transfers. */
 #endif
@@ -199,6 +200,18 @@ static uint32_t i2c_gd32_sync_timeout_ms_xfer(const struct device *dev,
 	return (uint32_t)timeout_ms;
 }
 
+/* A second STOP can stay pending and abort the next transfer. */
+static void i2c_gd32_request_stop(struct i2c_gd32_data *data, const struct i2c_gd32_config *cfg)
+{
+	unsigned int key = irq_lock();
+
+	if (!data->stop_requested) {
+		data->stop_requested = true;
+		I2C_CTL0(cfg->reg) |= I2C_CTL0_STOP;
+	}
+	irq_unlock(key);
+}
+
 static void i2c_gd32_segment_configure(const struct device *dev)
 {
 	struct i2c_gd32_data *data = dev->data;
@@ -213,6 +226,7 @@ static void i2c_gd32_segment_configure(const struct device *dev)
 	data->addr_is_read = is_read;
 	data->is_restart = false;
 	data->waiting_for_start = false;
+	data->stop_requested = false;
 
 	if (is_read) {
 #ifdef CONFIG_I2C_GD32_DMA
@@ -293,7 +307,7 @@ static void i2c_gd32_segment_complete(const struct device *dev, enum i2c_gd32_se
 	}
 
 	if (seg_end == I2C_GD32_SEG_END_STOP) {
-		I2C_CTL0(cfg->reg) |= I2C_CTL0_STOP;
+		i2c_gd32_request_stop(data, cfg);
 		data->sync_done = true;
 		k_sem_give(&data->sync_sem);
 		return;
@@ -305,7 +319,7 @@ static void i2c_gd32_segment_complete(const struct device *dev, enum i2c_gd32_se
 
 	if (data->seg_next >= data->num_msgs) {
 		data->errs |= I2C_GD32_ERR_TIMEOUT;
-		I2C_CTL0(cfg->reg) |= I2C_CTL0_STOP;
+		i2c_gd32_request_stop(data, cfg);
 		data->sync_done = true;
 		k_sem_give(&data->sync_sem);
 		return;
@@ -314,7 +328,7 @@ static void i2c_gd32_segment_complete(const struct device *dev, enum i2c_gd32_se
 	enum i2c_gd32_seg_end next_end;
 	if (i2c_gd32_segment_init(dev, data->seg_next, &next_end) != 0) {
 		data->errs |= I2C_GD32_ERR_OUERR;
-		I2C_CTL0(cfg->reg) |= I2C_CTL0_STOP;
+		i2c_gd32_request_stop(data, cfg);
 		data->sync_done = true;
 		k_sem_give(&data->sync_sem);
 		return;
@@ -465,7 +479,7 @@ static void i2c_gd32_handle_btc(const struct device *dev)
 		case 2:
 			if (seg_end == I2C_GD32_SEG_END_STOP) {
 				/* Stop condition must be generated before reading the last two bytes. */
-				I2C_CTL0(cfg->reg) |= I2C_CTL0_STOP;
+				i2c_gd32_request_stop(data, cfg);
 			}
 
 			for (counter = 2U; counter > 0; counter--) {
@@ -498,12 +512,14 @@ static void i2c_gd32_handle_addsend(const struct device *dev)
 	const struct i2c_gd32_config *cfg = dev->config;
 	enum i2c_gd32_seg_end seg_end = (data->seg_next >= data->num_msgs) ? I2C_GD32_SEG_END_STOP
 									   : I2C_GD32_SEG_END_RESTART;
+	unsigned int key;
 
 	if ((data->current->flags & I2C_MSG_READ) && (data->xfer_len <= 2U)) {
 		I2C_CTL0(cfg->reg) &= ~I2C_CTL0_ACKEN;
 	}
 
-	/* Clear ADDSEND bit */
+	/* Clearing ADDSEND releases SCL; a final empty segment or one-byte read needs STOP at once */
+	key = irq_lock();
 	I2C_STAT0(cfg->reg);
 	I2C_STAT1(cfg->reg);
 
@@ -513,19 +529,21 @@ static void i2c_gd32_handle_addsend(const struct device *dev)
 		data->waiting_for_start = true;
 		/* Enter repeated start condition */
 		I2C_CTL0(cfg->reg) |= I2C_CTL0_START;
+		irq_unlock(key);
 
 		return;
 	}
+
+	if ((seg_end == I2C_GD32_SEG_END_STOP) &&
+	    ((data->xfer_len == 0U) ||
+	     ((data->current->flags & I2C_MSG_READ) && (data->xfer_len == 1U)))) {
+		/* Enter stop condition */
+		i2c_gd32_request_stop(data, cfg);
+	}
+	irq_unlock(key);
 
 	if (data->xfer_len == 0U) {
 		i2c_gd32_segment_complete(dev, seg_end);
-		return;
-	}
-
-	if ((seg_end == I2C_GD32_SEG_END_STOP) && (data->current->flags & I2C_MSG_READ) &&
-	    (data->xfer_len == 1U)) {
-		/* Enter stop condition */
-		I2C_CTL0(cfg->reg) |= I2C_CTL0_STOP;
 	}
 }
 
@@ -538,11 +556,15 @@ static void i2c_gd32_handle_addsend_dma(const struct device *dev)
 						  ? I2C_GD32_SEG_END_STOP
 						  : I2C_GD32_SEG_END_RESTART;
 
+	unsigned int key;
+
 	/* DMAON must be set only after ADDSEND is cleared (GD32 RM 20.3.9). */
 	if (data->dma_is_read && data->xfer_len == 1U) {
 		I2C_CTL0(cfg->reg) &= ~I2C_CTL0_ACKEN;
 	}
 
+	/* Clearing ADDSEND releases SCL; DMALST or STOP must be set before the next byte is acked */
+	key = irq_lock();
 	I2C_STAT0(cfg->reg);
 	I2C_STAT1(cfg->reg);
 
@@ -552,6 +574,7 @@ static void i2c_gd32_handle_addsend_dma(const struct device *dev)
 		data->addr_is_read = true;
 		data->waiting_for_start = true;
 		I2C_CTL0(cfg->reg) |= I2C_CTL0_START;
+		irq_unlock(key);
 		return;
 	}
 
@@ -562,10 +585,11 @@ static void i2c_gd32_handle_addsend_dma(const struct device *dev)
 	}
 
 	if (seg_end == I2C_GD32_SEG_END_STOP && data->dma_is_read && data->xfer_len == 1U) {
-		I2C_CTL0(cfg->reg) |= I2C_CTL0_STOP;
+		i2c_gd32_request_stop(data, cfg);
 	}
 
 	I2C_CTL1(cfg->reg) |= I2C_CTL1_DMAON;
+	irq_unlock(key);
 }
 #endif /* CONFIG_I2C_GD32_DMA */
 
@@ -612,7 +636,7 @@ static void i2c_gd32_event_isr(const struct device *dev)
 		if (data->dma_active) {
 			if (!data->dma_is_read && data->dma_tx_done) {
 				/* Enter stop condition */
-				I2C_CTL0(cfg->reg) |= I2C_CTL0_STOP;
+				i2c_gd32_request_stop(data, cfg);
 				data->sync_done = true;
 				k_sem_give(&data->sync_sem);
 			}
@@ -683,7 +707,7 @@ static void i2c_gd32_error_isr(const struct device *dev)
 
 	if (data->errs != 0U) {
 		/* Enter stop condition */
-		I2C_CTL0(cfg->reg) |= I2C_CTL0_STOP;
+		i2c_gd32_request_stop(data, cfg);
 
 #ifdef CONFIG_I2C_GD32_DMA
 		if (data->dma_active) {
@@ -825,7 +849,7 @@ static void i2c_gd32_dma_callback(const struct device *dma_dev, void *user_data,
 		data->errs |= I2C_GD32_ERR_DMA;
 		(void)dma_stop(dma_dev, channel);
 		I2C_CTL1(cfg->reg) &= ~(I2C_CTL1_DMAON | I2C_CTL1_DMALST);
-		I2C_CTL0(cfg->reg) |= I2C_CTL0_STOP;
+		i2c_gd32_request_stop(data, cfg);
 		data->sync_done = true;
 		k_sem_give(&data->sync_sem);
 		return;
@@ -837,7 +861,7 @@ static void i2c_gd32_dma_callback(const struct device *dma_dev, void *user_data,
 		I2C_CTL1(cfg->reg) &= ~(I2C_CTL1_DMAON | I2C_CTL1_DMALST);
 		/* For N>=2 the STOP is generated on DMA completion (GD32 RM 20.3.9). */
 		if (data->xfer_len >= 2U) {
-			I2C_CTL0(cfg->reg) |= I2C_CTL0_STOP;
+			i2c_gd32_request_stop(data, cfg);
 		}
 		data->sync_done = true;
 		k_sem_give(&data->sync_sem);
@@ -845,7 +869,7 @@ static void i2c_gd32_dma_callback(const struct device *dma_dev, void *user_data,
 		I2C_CTL1(cfg->reg) &= ~I2C_CTL1_DMAON;
 		data->dma_tx_done = true;
 		if (I2C_STAT0(cfg->reg) & I2C_STAT0_BTC) {
-			I2C_CTL0(cfg->reg) |= I2C_CTL0_STOP;
+			i2c_gd32_request_stop(data, cfg);
 			data->sync_done = true;
 			k_sem_give(&data->sync_sem);
 		}
