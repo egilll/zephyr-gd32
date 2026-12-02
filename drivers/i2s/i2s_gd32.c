@@ -401,7 +401,24 @@ static bool gd32_i2s_on_time(struct stream *stream)
 	return !late;
 }
 
-static const char *gd32_i2s_tx_complete_locked(struct stream *stream)
+/* Copy with the lock released. Returns false if the stream was restarted meanwhile. */
+static bool gd32_i2s_copy_unlocked(struct stream *stream, k_spinlock_key_t *key, void *dst,
+				   const void *src)
+{
+	struct i2s_gd32_data *data = stream->dev->data;
+	const uint32_t generation = stream->generation;
+
+	k_spin_unlock(&data->lock, *key);
+	if (src != NULL) {
+		memcpy(dst, src, stream->cfg.block_size);
+	} else {
+		memset(dst, 0, stream->cfg.block_size);
+	}
+	*key = k_spin_lock(&data->lock);
+	return generation == stream->generation;
+}
+
+static const char *gd32_i2s_tx_complete_locked(struct stream *stream, k_spinlock_key_t *key)
 {
 	const struct i2s_gd32_config *cfg = stream->dev->config;
 	const uint8_t done = stream->active;
@@ -425,15 +442,20 @@ static const char *gd32_i2s_tx_complete_locked(struct stream *stream)
 	}
 	bool take = stream->state == I2S_STATE_RUNNING || stream->drain;
 
-	stream->pending[done] = take && k_msgq_get(stream->msgq, &item, K_NO_WAIT) == 0;
-	if (stream->pending[done]) {
-		memcpy(memory, item.mem_block, stream->cfg.block_size);
+	const bool have_block = take && k_msgq_get(stream->msgq, &item, K_NO_WAIT) == 0;
+
+	stream->pending[done] = have_block;
+	if (!have_block && stream->state == I2S_STATE_RUNNING) {
+		stream->silent_frames += gd32_i2s_block_frames(stream);
+	}
+	const bool current =
+		gd32_i2s_copy_unlocked(stream, key, memory, have_block ? item.mem_block : NULL);
+
+	if (have_block) {
 		k_mem_slab_free(stream->cfg.mem_slab, item.mem_block);
-	} else {
-		memset(memory, 0, stream->cfg.block_size);
-		if (stream->state == I2S_STATE_RUNNING) {
-			stream->silent_frames += gd32_i2s_block_frames(stream);
-		}
+	}
+	if (!current) {
+		return NULL;
 	}
 	sys_cache_data_flush_range(memory, stream->cfg.block_size);
 	if (dma_gd32_active_buffer_get(stream->dma_dev, stream->dma_channel) != stream->active) {
@@ -443,8 +465,8 @@ static const char *gd32_i2s_tx_complete_locked(struct stream *stream)
 	return NULL;
 }
 
-static const char *gd32_i2s_rx_complete_locked(struct stream *stream, uint32_t started,
-					       uint32_t budget)
+static const char *gd32_i2s_rx_complete_locked(struct stream *stream, k_spinlock_key_t *key,
+					       uint32_t started, uint32_t budget)
 {
 	const struct i2s_gd32_config *cfg = stream->dev->config;
 	const uint8_t done = stream->active;
@@ -456,7 +478,10 @@ static const char *gd32_i2s_rx_complete_locked(struct stream *stream, uint32_t s
 	stream->timestamp_cycles = k_cycle_get_64();
 	sys_cache_data_invd_range(memory, stream->cfg.block_size);
 	if (k_mem_slab_alloc(stream->cfg.mem_slab, &copy, K_NO_WAIT) == 0) {
-		memcpy(copy, memory, stream->cfg.block_size);
+		if (!gd32_i2s_copy_unlocked(stream, key, copy, memory)) {
+			k_mem_slab_free(stream->cfg.mem_slab, copy);
+			return NULL;
+		}
 		if (k_cycle_get_32() - started >= budget ||
 		    dma_gd32_active_buffer_get(stream->dma_dev, stream->dma_channel) != stream->active) {
 			k_mem_slab_free(stream->cfg.mem_slab, copy);
@@ -526,18 +551,19 @@ static void gd32_i2s_dma_callback(const struct device *dma_dev, void *arg, uint3
 			gd32_i2s_fail_locked(stream);
 			failure = "no DMA copy window";
 		} else if (stream->dir == I2S_DIR_RX) {
-			failure = gd32_i2s_rx_complete_locked(stream, started, budget);
+			failure = gd32_i2s_rx_complete_locked(stream, &key, started, budget);
 		} else {
-			failure = gd32_i2s_tx_complete_locked(stream);
+			failure = gd32_i2s_tx_complete_locked(stream, &key);
 		}
 		const uint32_t elapsed = k_cycle_get_32() - started;
 
 		stream->max_service_cycles = MAX(stream->max_service_cycles, elapsed);
-		if (elapsed >= budget) {
+		if (elapsed < budget) {
+			stream->min_margin_cycles =
+				MIN(stream->min_margin_cycles, budget - elapsed);
+		} else if (gd32_i2s_active(stream)) {
 			gd32_i2s_fail_locked(stream);
 			failure = "DMA service deadline";
-		} else {
-			stream->min_margin_cycles = MIN(stream->min_margin_cycles, budget - elapsed);
 		}
 	}
 	k_spin_unlock(&data->lock, key);
@@ -1439,17 +1465,21 @@ static int i2s_gd32_read(const struct device *dev, void **mem_block, size_t *siz
 	return ret == -ENOMSG ? -EBUSY : ret;
 }
 
-/** Strict streams may fill an empty future bank before the next completion. */
-static void gd32_i2s_feed_empty_locked(struct stream *stream)
+/*
+ * Publish the new block only if DMA is still on the current bank. A completion
+ * interrupt during the copy sees an empty bank and reports an underrun.
+ */
+static void gd32_i2s_feed_empty_locked(struct stream *stream, k_spinlock_key_t *key)
 {
 	const struct i2s_gd32_config *cfg = stream->dev->config;
 	struct dma_status progress;
 	struct queue_item item;
-	const uint8_t next = stream->active ^ 1U;
+	const uint8_t current = stream->active;
+	const uint8_t next = current ^ 1U;
 	const uint32_t started = k_cycle_get_32();
 
 	if (cfg->continuous || stream->state != I2S_STATE_RUNNING || stream->pending[next] ||
-	    dma_gd32_active_buffer_get(stream->dma_dev, stream->dma_channel) != stream->active ||
+	    dma_gd32_active_buffer_get(stream->dma_dev, stream->dma_channel) != current ||
 	    dma_get_status(stream->dma_dev, stream->dma_channel, &progress) != 0 ||
 	    progress.pending_length <= 16U) {
 		return;
@@ -1461,12 +1491,15 @@ static void gd32_i2s_feed_empty_locked(struct stream *stream)
 		return;
 	}
 	uint8_t *memory = cfg->tx_memory + next * cfg->dma_buffer_size;
+	const bool fed = gd32_i2s_copy_unlocked(stream, key, memory, item.mem_block);
 
-	memcpy(memory, item.mem_block, stream->cfg.block_size);
-	sys_cache_data_flush_range(memory, stream->cfg.block_size);
 	k_mem_slab_free(stream->cfg.mem_slab, item.mem_block);
-	if (k_cycle_get_32() - started >= budget ||
-	    dma_gd32_active_buffer_get(stream->dma_dev, stream->dma_channel) != stream->active) {
+	if (!fed) {
+		return;
+	}
+	sys_cache_data_flush_range(memory, stream->cfg.block_size);
+	if (k_cycle_get_32() - started >= budget || stream->active != current ||
+	    dma_gd32_active_buffer_get(stream->dma_dev, stream->dma_channel) != current) {
 		gd32_i2s_fail_locked(stream);
 		return;
 	}
@@ -1506,13 +1539,23 @@ static int i2s_gd32_write(const struct device *dev, void *mem_block, size_t size
 			deadline = stream->cfg.timeout == SYS_FOREVER_MS ? INT64_MAX :
 				k_uptime_get() + stream->cfg.timeout;
 			initialized = true;
-			memset((uint8_t *)mem_block + size, 0, block_size - size);
+			if (size < block_size) {
+				/* The writer still owns the block, so pad it unlocked */
+				k_spin_unlock(&data->lock, key);
+				memset((uint8_t *)mem_block + size, 0, block_size - size);
+				key = k_spin_lock(&data->lock);
+				if (generation != stream->generation) {
+					k_spin_unlock(&data->lock, key);
+					k_mutex_unlock(&data->api_lock);
+					return -EIO;
+				}
+			}
 		}
 		/** Successful publication under the state lock is the ownership transfer. */
 		int ret = queue_put(stream->msgq, mem_block, block_size, 0);
 
 		if (ret == 0) {
-			gd32_i2s_feed_empty_locked(stream);
+			gd32_i2s_feed_empty_locked(stream, &key);
 		}
 		k_spin_unlock(&data->lock, key);
 		k_mutex_unlock(&data->api_lock);
